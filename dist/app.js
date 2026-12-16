@@ -85,6 +85,11 @@ const I18N = {
     "un.uninstall": "卸载", "un.cancel": "取消", "un.done": "已卸载 {name}",
     "un.confirmTitle": "卸载 {name}?",
     "an.sub": "看看磁盘空间都去哪了", "an.scanning": "正在统计目录大小…",
+    "an.rescan": "重新扫描", "an.rescanning": "正在重新统计本地占用，大目录可能需要几分钟…",
+    "an.partial": "部分结果", "an.unavailable": "无法统计", "an.deferred": "按需展开",
+    "an.skipped": "跳过 {n} 项", "an.shared": "已去重 {size}",
+    "an.incomplete": "部分目录未完整统计。可重新扫描以核对本地占用。",
+    "an.measured": "按目录分别统计已分配空间，跳过云盘和嵌套卷。各目录可能共享数据，请勿相加估算可释放空间。",
     "an.home": "主目录", "an.downloads": "下载", "an.apps": "应用", "an.root": "根目录",
     "an.daysAgo": "{d} 天未访问", "an.today": "今天用过",
     "hi.sub": "每一次清理都有记录", "hi.empty": "暂无清理记录",
@@ -159,6 +164,11 @@ const I18N = {
     "un.uninstall": "Uninstall", "un.cancel": "Cancel", "un.done": "Uninstalled {name}",
     "un.confirmTitle": "Uninstall {name}?",
     "an.sub": "See where your disk space went", "an.scanning": "Sizing up directories…",
+    "an.rescan": "Rescan", "an.rescanning": "Measuring local usage. Large folders may take several minutes…",
+    "an.partial": "Partial", "an.unavailable": "Unavailable", "an.deferred": "Open to inspect",
+    "an.skipped": "{n} skipped", "an.shared": "{size} deduplicated",
+    "an.incomplete": "Some results are incomplete. Rescan to check local usage.",
+    "an.measured": "Allocated space per folder, excluding cloud folders and nested volumes. Folders may share data, so totals can exceed reclaimable space.",
     "an.home": "Home", "an.downloads": "Downloads", "an.apps": "Apps", "an.root": "Root",
     "an.daysAgo": "{d}d untouched", "an.today": "used today",
     "hi.sub": "Every cleanup, on the record", "hi.empty": "No cleanup sessions yet",
@@ -904,7 +914,11 @@ function anEnter() {
   if (!anStack.length) anStack = [window.__HOME__ || "/Users"];
   anLoad();
 }
-async function anLoad() {
+let anRequest = 0;
+const anRescan = $("#an-rescan");
+anRescan.onclick = () => anLoad(true);
+async function anLoad(fresh = false) {
+  const request = ++anRequest;
   const path = anStack[anStack.length - 1];
   const crumbs = $("#an-crumbs");
   crumbs.innerHTML = "";
@@ -919,30 +933,52 @@ async function anLoad() {
   });
 
   const listEl = $("#an-list");
-  listEl.innerHTML = `<div class="glass center-card"><div class="spin-ring"></div><p class="muted">${esc(t("an.scanning"))}</p></div>`;
+  listEl.innerHTML = `<div class="glass center-card"><div class="spin-ring"></div><p class="muted">${esc(t(fresh ? "an.rescanning" : "an.scanning"))}</p></div>`;
   try {
-    const root = await getMoleRoot();
-    const raw = await runJson(`${sh(root + "/bin/analyze-go")} -json ${sh(path)}`);
-    const data = JSON.parse(raw);
+    let data;
+    if (fresh) {
+      anRescan.disabled = true;
+      data = { entries: await inv("rescan_disk", { path }) };
+    } else {
+      const root = await getMoleRoot();
+      data = JSON.parse(await runJson(`${sh(root + "/bin/analyze-go")} -json ${sh(path)}`));
+    }
+    // A previous folder's scan can finish after breadcrumb navigation.
+    if (request !== anRequest) return;
     const entries = (data.entries || []).sort((a, b) => b.size - a.size).slice(0, 60);
     listEl.innerHTML = "";
-    const max = entries.length ? entries[0].size : 1;
+    const incomplete = data.scan_status === "partial" || data.scan_status === "unavailable" ||
+      entries.some(e => ["partial", "unavailable", "pending"].includes(e.scan_status));
+    if (fresh || incomplete) {
+      listEl.appendChild(h(`<p class="muted">${esc(t(fresh ? "an.measured" : "an.incomplete"))}</p>`));
+    }
+    const max = entries[0]?.size || 1;
     entries.forEach((en, i) => {
+      const missing = ["pending", "unavailable", "deferred"].includes(en.scan_status);
+      const notes = [];
+      if (missing) notes.push(t(en.scan_status === "deferred" ? "an.deferred" : "an.unavailable"));
+      else if (en.scan_status === "partial") notes.push(t("an.partial"));
+      if (en.skipped) notes.push(t("an.skipped", { n: en.skipped }));
+      if (en.shared) notes.push(t("an.shared", { size: fmtBytes(en.shared) }));
       const days = en.last_access ? Math.floor((Date.now() - new Date(en.last_access)) / 86400000) : null;
       const row = h(`
         <div class="glass an-row ${en.is_dir ? "dir" : ""}" style="animation-delay:${Math.min(i * 0.02, 0.4)}s">
-          <div class="an-bar" style="transform: scaleX(${Math.max(en.size / max, 0.004)})"></div>
+          <div class="an-bar" style="transform: scaleX(${missing ? 0 : Math.max(en.size / max, 0.004)})"></div>
           <span class="an-emoji">${en.is_dir ? "📁" : "📄"}</span>
           <span class="an-name">${esc(en.name)}</span>
+          ${notes.length ? `<span class="an-extra">${esc(notes.join(" · "))}</span>` : ""}
           ${days != null ? `<span class="an-extra">${days < 1 ? esc(t("an.today")) : esc(t("an.daysAgo", { d: days }))}</span>` : ""}
-          <span class="an-size">${fmtBytes(en.size)}</span>
+          <span class="an-size">${missing ? "—" : fmtBytes(en.size)}</span>
         </div>`);
       if (en.is_dir) row.addEventListener("click", () => { anStack.push(en.path); anLoad(); });
       listEl.appendChild(row);
     });
-    if (!entries.length) listEl.innerHTML = `<div class="glass center-card"><p class="muted">∅</p></div>`;
+    if (!entries.length && !incomplete) listEl.innerHTML = `<div class="glass center-card"><p class="muted">∅</p></div>`;
   } catch (e) {
+    if (request !== anRequest) return;
     listEl.innerHTML = `<div class="glass center-card"><p class="muted">${esc(String(e))}</p></div>`;
+  } finally {
+    if (fresh) anRescan.disabled = false;
   }
 }
 
