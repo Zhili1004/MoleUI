@@ -9,6 +9,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod disk;
+
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -270,6 +272,14 @@ fn kill_task(state: State<'_, AppState>, id: String) -> Result<(), String> {
         let _ = child.kill();
     }
     Ok(())
+}
+
+/// Explicit, cache-independent rescan. Keep the WebView responsive on large trees.
+#[tauri::command]
+async fn rescan_disk(path: PathBuf) -> Result<Vec<disk::Entry>, String> {
+    tauri::async_runtime::spawn_blocking(move || disk::scan(&path))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 /// One-shot blocking capture, returns stdout. For JSON producers
@@ -579,6 +589,7 @@ fn main() {
             run_capture,
             kill_task,
             run_json,
+            rescan_disk,
             read_mole_config,
             write_mole_config,
             mole_root,
